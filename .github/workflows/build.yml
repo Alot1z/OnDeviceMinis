@@ -1,0 +1,248 @@
+name: Build unsigned iOS IPA
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ondeviceminis-ipa-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build and package Minis (unsigned)
+    runs-on: macos-15
+    timeout-minutes: 30
+    env:
+      XCODE_APP: /Applications/Xcode_26.2.app
+      EXPECTED_SDK: "26.2"
+      EXPECTED_BUNDLE_ID: com.alot1z.ondeviceminis
+      EXPECTED_MIN_OS: "26.0"
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Zero-upstream check
+        run: python3 scripts/check_zero_upstream.py
+
+      - name: Select Xcode 26.2 and check iOS SDK
+        run: |
+          set -euo pipefail
+          if [ ! -d "$XCODE_APP" ]; then
+            echo "::error::Xcode 26.2 not found at $XCODE_APP"
+            ls -d /Applications/Xcode*.app || true
+            exit 1
+          fi
+          sudo xcode-select -s "$XCODE_APP/Contents/Developer"
+          echo "== xcodebuild =="
+          xcodebuild -version
+          echo "== swift =="
+          swift --version
+          SDK="$(xcrun --sdk iphoneos --show-sdk-version)"
+          echo "iOS SDK: $SDK"
+          if [ "$SDK" != "$EXPECTED_SDK" ]; then
+            echo "::error::Expected iOS SDK $EXPECTED_SDK, found $SDK"
+            exit 1
+          fi
+          mkdir -p build/reports dist
+          {
+            echo "# Toolchain"
+            echo
+            echo "- Commit: ${{ github.sha }}"
+            echo "- Run: ${{ github.run_id }} attempt ${{ github.run_attempt }}"
+            echo "- Runner: ${{ runner.os }} ${{ runner.arch }}"
+            echo "- macOS: $(sw_vers -productVersion) ($(sw_vers -buildVersion))"
+            echo "- Xcode: $(xcodebuild -version | paste -sd ' ' -)"
+            echo "- iOS SDK: $SDK"
+            echo "- Swift: $(swift --version 2>&1 | paste -sd ' ' -)"
+          } | tee build/reports/toolchain-report.md
+
+      - name: Check build settings
+        run: |
+          set -euo pipefail
+          xcodebuild -project Minis.xcodeproj -scheme Minis -configuration Release \
+            -destination 'generic/platform=iOS' -derivedDataPath build/DerivedData \
+            CODE_SIGNING_ALLOWED=NO -showBuildSettings > build/reports/build-settings.txt
+          get() { awk -F ' = ' -v k="$1" '$1 ~ "^ *" k "$" { print $2; exit }' build/reports/build-settings.txt; }
+          BUNDLE="$(get PRODUCT_BUNDLE_IDENTIFIER)"
+          DEPLOY="$(get IPHONEOS_DEPLOYMENT_TARGET)"
+          ARCHS="$(get ARCHS)"
+          PLATFORM="$(get PLATFORM_NAME)"
+          SDK_NAME="$(get SDK_NAME)"
+          echo "bundle id: $BUNDLE"
+          echo "deployment target: $DEPLOY"
+          echo "archs: $ARCHS"
+          echo "platform: $PLATFORM"
+          echo "SDK: $SDK_NAME"
+          if [ "$BUNDLE" != "$EXPECTED_BUNDLE_ID" ]; then
+            echo "::error::Expected bundle id $EXPECTED_BUNDLE_ID, found $BUNDLE"
+            exit 1
+          fi
+          if [ "$DEPLOY" != "$EXPECTED_MIN_OS" ]; then
+            echo "::error::Expected deployment target $EXPECTED_MIN_OS, found $DEPLOY"
+            exit 1
+          fi
+          if [ "$PLATFORM" != "iphoneos" ]; then
+            echo "::error::Expected platform iphoneos, found $PLATFORM"
+            exit 1
+          fi
+          case " $ARCHS " in
+            *" arm64 "*) ;;
+            *) echo "::error::Expected arm64 in ARCHS, found $ARCHS"; exit 1 ;;
+          esac
+          {
+            echo "# Build settings"
+            echo
+            echo "- PRODUCT_BUNDLE_IDENTIFIER: $BUNDLE"
+            echo "- IPHONEOS_DEPLOYMENT_TARGET: $DEPLOY"
+            echo "- ARCHS: $ARCHS"
+            echo "- PLATFORM_NAME: $PLATFORM"
+            echo "- SDK_NAME: $SDK_NAME"
+          } > build/reports/build-settings-summary.md
+
+      - name: Build app (Release, generic iOS device, unsigned)
+        run: |
+          set -euo pipefail
+          xcodebuild -project Minis.xcodeproj -scheme Minis -configuration Release \
+            -destination 'generic/platform=iOS' -derivedDataPath build/DerivedData \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
+            build 2>&1 | tee build/xcodebuild.log
+
+      - name: Package unsigned IPA
+        run: |
+          set -euo pipefail
+          APP="$(find build/DerivedData/Build/Products/Release-iphoneos -maxdepth 1 -name 'Minis.app' | head -1)"
+          if [ ! -d "$APP" ]; then
+            echo "::error::Minis.app not found in build products"
+            exit 1
+          fi
+          rm -rf Payload dist
+          mkdir -p Payload dist
+          cp -R "$APP" Payload/
+          zip -qry dist/OnDeviceMinis-unsigned.ipa Payload -x "*.DS_Store" "__MACOSX/*"
+          cp build/xcodebuild.log dist/xcodebuild.log
+          cp build/reports/toolchain-report.md dist/toolchain-report.md
+          cp build/reports/build-settings-summary.md dist/build-settings-summary.md
+          ls -lh dist/OnDeviceMinis-unsigned.ipa
+
+      - name: Validate unsigned IPA structure
+        run: |
+          set -euo pipefail
+          IPA="dist/OnDeviceMinis-unsigned.ipa"
+          CHECK="$RUNNER_TEMP/ipa-check"
+          rm -rf "$CHECK"
+          mkdir -p "$CHECK"
+          unzip -q "$IPA" -d "$CHECK"
+          APP="$CHECK/Payload/Minis.app"
+          if [ ! -d "$APP" ]; then
+            echo "::error::Payload/Minis.app is missing"
+            exit 1
+          fi
+          if [ ! -f "$APP/Info.plist" ]; then
+            echo "::error::Info.plist is missing"
+            exit 1
+          fi
+          BID="$(plutil -extract CFBundleIdentifier raw "$APP/Info.plist")"
+          EXE="$(plutil -extract CFBundleExecutable raw "$APP/Info.plist")"
+          MINOS="$(plutil -extract MinimumOSVersion raw "$APP/Info.plist")"
+          echo "bundle id: $BID"
+          echo "executable: $EXE"
+          echo "minimum OS: $MINOS"
+          if [ "$BID" != "$EXPECTED_BUNDLE_ID" ]; then
+            echo "::error::Wrong CFBundleIdentifier: $BID"
+            exit 1
+          fi
+          if [ "$EXE" != "Minis" ]; then
+            echo "::error::Wrong CFBundleExecutable: $EXE"
+            exit 1
+          fi
+          if [ "$MINOS" != "$EXPECTED_MIN_OS" ]; then
+            echo "::error::Wrong MinimumOSVersion: $MINOS"
+            exit 1
+          fi
+          if [ ! -f "$APP/$EXE" ]; then
+            echo "::error::Executable file $EXE is missing"
+            exit 1
+          fi
+          ARCHS="$(lipo -archs "$APP/$EXE")"
+          echo "archs: $ARCHS"
+          case " $ARCHS " in
+            *" arm64 "*) ;;
+            *) echo "::error::Executable is not arm64: $ARCHS"; exit 1 ;;
+          esac
+          FILE_OUT="$(file "$APP/$EXE")"
+          echo "file: $FILE_OUT"
+          case "$FILE_OUT" in
+            *Mach-O*) ;;
+            *) echo "::error::Executable is not a Mach-O file"; exit 1 ;;
+          esac
+          if [ -e "$APP/_CodeSignature" ] || [ -e "$APP/embedded.mobileprovision" ]; then
+            echo "::error::Signature artifacts found in an unsigned build"
+            exit 1
+          fi
+          SHA="$(shasum -a 256 "$IPA" | awk '{print $1}')"
+          echo "$SHA  OnDeviceMinis-unsigned.ipa" > dist/OnDeviceMinis-unsigned.ipa.sha256
+          {
+            echo "# IPA validation report"
+            echo
+            echo "- File: OnDeviceMinis-unsigned.ipa"
+            echo "- SHA-256: $SHA"
+            echo "- Bundle id: $BID"
+            echo "- Executable: $EXE"
+            echo "- Architecture: $ARCHS"
+            echo "- Mach-O type: $FILE_OUT"
+            echo "- MinimumOSVersion: $MINOS"
+            echo "- Signature: none (no _CodeSignature, no provisioning profile)"
+            echo
+            echo "PASS"
+          } | tee dist/IPA-VALIDATION-REPORT.md
+
+      - name: Write build provenance
+        run: |
+          set -euo pipefail
+          IPA="dist/OnDeviceMinis-unsigned.ipa"
+          SHA="$(shasum -a 256 "$IPA" | awk '{print $1}')"
+          SIDE="$(awk '{print $1}' dist/OnDeviceMinis-unsigned.ipa.sha256)"
+          if [ "$SHA" != "$SIDE" ]; then
+            echo "::error::IPA SHA-256 does not match the sidecar"
+            exit 1
+          fi
+          RUN_ID="${GITHUB_RUN_ID:-local-placeholder}"
+          {
+            echo "# Build provenance"
+            echo
+            echo "- Repository: ${{ github.repository }}"
+            echo "- Commit: ${GITHUB_SHA}"
+            echo "- Workflow run id: ${RUN_ID} (attempt ${GITHUB_RUN_ATTEMPT:-1})"
+            echo "- Event: ${GITHUB_EVENT_NAME:-local}"
+            echo "- Runner OS: $(sw_vers -productName) $(sw_vers -productVersion) ($(uname -m))"
+            echo "- Xcode: $(xcodebuild -version | paste -sd ' ' -)"
+            echo "- iOS SDK: $(xcrun --sdk iphoneos --show-sdk-version)"
+            echo "- Deployment target: $EXPECTED_MIN_OS"
+            echo "- Swift packages: none"
+            echo "- Artifact: OnDeviceMinis-unsigned-ipa"
+            echo "- IPA file: OnDeviceMinis-unsigned.ipa"
+            echo "- IPA SHA-256: ${SHA}"
+          } > dist/BUILD-PROVENANCE.md
+          cp dist/BUILD-PROVENANCE.md build/reports/BUILD-PROVENANCE.md
+          cat dist/BUILD-PROVENANCE.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload unsigned IPA artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: OnDeviceMinis-unsigned-ipa
+          path: |
+            dist/OnDeviceMinis-unsigned.ipa
+            dist/OnDeviceMinis-unsigned.ipa.sha256
+            dist/IPA-VALIDATION-REPORT.md
+            dist/BUILD-PROVENANCE.md
+            dist/build-settings-summary.md
+            dist/toolchain-report.md
+            dist/xcodebuild.log
+          if-no-files-found: error
+          retention-days: 30
